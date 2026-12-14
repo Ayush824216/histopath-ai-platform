@@ -1,6 +1,11 @@
 
 from pathlib import Path
 import time
+import gc
+import os
+
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
 
 import numpy as np
 from PIL import Image
@@ -8,6 +13,14 @@ from PIL import Image
 import torch
 import torch.nn as nn
 from torchvision import models
+
+
+torch.set_num_threads(1)
+
+try:
+    torch.set_num_interop_threads(1)
+except RuntimeError:
+    pass
 
 
 MEAN = np.array(
@@ -61,9 +74,8 @@ class ModelRegistry:
 
         self.folder = Path(folder)
 
-        self.device = torch.device(
-            "cuda" if torch.cuda.is_available() else "cpu"
-        )
+        # Render deployment uses CPU.
+        self.device = torch.device("cpu")
 
         self.files = {
             "Seed 42": "best_auditor_seed42.pt",
@@ -71,7 +83,9 @@ class ModelRegistry:
             "Seed 2024": "best_auditor_seed2024.pt"
         }
 
-        self.cache = {}
+        # Keep only one model in memory.
+        self.model = None
+        self.loaded_seed = None
 
     def available(self):
 
@@ -85,51 +99,60 @@ class ModelRegistry:
         if seed not in self.files:
             raise ValueError("Unknown checkpoint seed.")
 
-        if seed not in self.cache:
+        # Reuse model if the same seed is selected.
+        if self.model is not None and self.loaded_seed == seed:
+            return self.model
 
-            path = self.folder / self.files[seed]
+        # Release previously loaded model.
+        if self.model is not None:
+            del self.model
+            self.model = None
+            self.loaded_seed = None
+            gc.collect()
 
-            if not path.exists():
-                raise FileNotFoundError(
-                    f"Checkpoint missing: {path}"
-                )
+        path = self.folder / self.files[seed]
 
-            try:
-                state = torch.load(
-                    path,
-                    map_location=self.device,
-                    weights_only=True
-                )
-
-            except TypeError:
-                state = torch.load(
-                    path,
-                    map_location=self.device
-                )
-
-            model = QualityAuditor().to(self.device)
-
-            model.load_state_dict(
-                state,
-                strict=True
+        if not path.exists():
+            raise FileNotFoundError(
+                f"Checkpoint missing: {path}"
             )
 
-            model.eval()
+        model = QualityAuditor()
 
-            self.cache[seed] = model
+        try:
+            state = torch.load(
+                path,
+                map_location="cpu",
+                weights_only=True,
+                mmap=True
+            )
+        except TypeError:
+            state = torch.load(
+                path,
+                map_location="cpu",
+                weights_only=True
+            )
 
-        return self.cache[seed]
+        model.load_state_dict(state, strict=True)
+
+        del state
+        gc.collect()
+
+        model.eval()
+
+        self.model = model
+        self.loaded_seed = seed
+
+        return self.model
 
     def preprocess(self, image):
 
         image = image.convert("RGB")
 
-        if image.size != (224, 224):
-
-            image = image.resize(
-                (224, 224),
-                Image.Resampling.BILINEAR
-            )
+        image = image.resize(
+            (224, 224),
+            Image.Resampling.BILINEAR
+        )
 
         array = np.asarray(
             image,
@@ -142,16 +165,13 @@ class ModelRegistry:
             np.ascontiguousarray(array)
         )
 
-        return tensor.unsqueeze(0).to(self.device)
+        return tensor.unsqueeze(0)
 
     def predict(self, image, seed, threshold=0.5):
 
         model = self.load(seed)
 
         x = self.preprocess(image)
-
-        if self.device.type == "cuda":
-            torch.cuda.synchronize()
 
         start = time.perf_counter()
 
@@ -161,43 +181,34 @@ class ModelRegistry:
 
             raw_logit = synthetic_logit.reshape(-1)[0]
 
-            # Convert the original logit to float64 before sigmoid.
-            # This preserves very small non-zero probabilities.
-            probability_tensor = torch.sigmoid(
-                raw_logit.to(torch.float64)
-            )
-
             probability = float(
-                probability_tensor.cpu().item()
+                torch.sigmoid(
+                    raw_logit.to(torch.float64)
+                ).item()
             )
 
             quality_score = float(
-                quality_output.reshape(-1)[0].cpu().item()
+                quality_output.reshape(-1)[0].item()
             )
 
-            raw = float(raw_logit.cpu().item())
-
-        if self.device.type == "cuda":
-            torch.cuda.synchronize()
+            raw = float(raw_logit.item())
 
         latency = (
             time.perf_counter() - start
         ) * 1000
 
+        del x
+        gc.collect()
+
         return {
             "quality_score": quality_score,
-
             "synthetic_logit": raw,
-
             "synthetic_probability": probability,
-
             "predicted_label": (
                 "Synthetic"
                 if probability >= threshold
                 else "Real"
             ),
-
             "threshold": float(threshold),
-
             "latency_ms": float(latency)
         }

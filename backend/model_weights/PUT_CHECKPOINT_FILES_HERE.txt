@@ -1,0 +1,4 @@
+Copy your three checkpoint files here:
+e:\NLP\outputs_A_to_B_final\best_auditor_seed42.pt
+e:\NLP\outputs_A_to_B_final\best_auditor_seed123.pt
+e:\NLP\outputs_A_to_B_final\best_auditor_seed2024.pt
